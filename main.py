@@ -2,7 +2,6 @@ import asyncio
 from datetime import datetime
 import io
 import os
-import re
 import discord
 from discord.ext import commands
 from PIL import Image, ImageDraw
@@ -38,6 +37,47 @@ INFO_EMBED_DESCRIPTION = (
     "نمتني لك التوفيق\n\n"
     "ادارة:sudanship"
 )
+
+# ترتيب الأزرار مطابق لصورة الشرح (18 زر على 5 صفوف: 4، 4، 4، 4، 2)
+# ويطابق أسماء الإيموجيات المرفوعة في السيرفر: 1_ حتى 18:
+BUTTON_LAYOUT: list[tuple[str, str, int]] = [
+    # الصف 0: تعديل اسم الروم | عدد الأعضاء | قفل الروم | فتح الروم
+    ("rename", "1_", 0),
+    ("limit", "2_", 0),
+    ("lock", "3_", 0),
+    ("unlock", "4_", 0),
+    # الصف 1: مرئي | غير مرئي | فتح دردشة | قفل دردشة
+    ("show", "5_", 1),
+    ("hide", "6_", 1),
+    ("unlock_chat", "7_", 1),
+    ("lock_chat", "8_", 1),
+    # الصف 2: سكون | ثقة | عدم الثقة | حظر عضو
+    ("sleep", "9_", 2),
+    ("trust", "10", 2),
+    ("untrust", "11", 2),
+    ("ban", "12", 2),
+    # الصف 3: رفع الحظر | دعوة عضو | حذف الدردشة | ميوت عام
+    ("unban", "13", 3),
+    ("invite", "14", 3),
+    ("clear_chat", "15", 3),
+    ("mute_all", "16", 3),
+    # الصف 4: إشعار إداري | معلومات
+    ("staff_alert", "17", 4),
+    ("info", "18", 4),
+]
+
+
+def resolve_guild_emoji(guild: discord.Guild | None, emoji_name: str) -> discord.Emoji | str | None:
+    if not guild:
+        return None
+    target_clean = emoji_name.rstrip("_")
+    for em in guild.emojis:
+        if em.name == emoji_name:
+            return em
+    for em in guild.emojis:
+        if em.name.rstrip("_") == target_clean:
+            return em
+    return None
 
 
 def exact_member_name(name: str) -> str:
@@ -545,11 +585,178 @@ class InviteSelectView(discord.ui.View):
             )
 
 
+class ControlActionButton(discord.ui.Button):
+    def __init__(self, action_key: str, emoji_ref: discord.Emoji | str | None, fallback_label: str, row: int):
+        super().__init__(
+            label=None if emoji_ref else fallback_label,
+            emoji=emoji_ref,
+            style=discord.ButtonStyle.secondary,
+            row=row,
+            custom_id=f"ctrl_{action_key}",
+        )
+        self.action_key = action_key
+
+    async def callback(self, interaction: discord.Interaction):
+        parent_view: RoomControlView = self.view  # type: ignore
+        ch, info = await parent_view._get_room_and_owner(interaction)
+        if not ch or not info:
+            return
+
+        act = self.action_key
+
+        if act == "rename":
+            await interaction.response.send_modal(RenameModal(ch, interaction.user.id))
+
+        elif act == "limit":
+            await interaction.response.send_modal(LimitModal(ch, interaction.user.id))
+
+        elif act == "lock":
+            if not info.get("locked") and ch.user_limit:
+                info["saved_limit"] = ch.user_limit
+            current_count = max(1, min(99, len([m for m in ch.members if not m.bot])))
+            info["locked"] = True
+            await ch.edit(user_limit=current_count)
+            await apply_member_access_overwrites(ch, info)
+            await interaction.response.send_message(f"تم قفل الروم وتحديد العدد الحالي ({current_count}).", ephemeral=True)
+
+        elif act == "unlock":
+            restored = info.get("saved_limit", 0)
+            info["locked"] = False
+            await ch.edit(user_limit=restored)
+            await apply_member_access_overwrites(ch, info)
+            await interaction.response.send_message(
+                f"تم فتح الروم وإرجاع الحد إلى: **{'غير محدد' if restored == 0 else restored}**.", ephemeral=True
+            )
+
+        elif act == "show":
+            info["hidden"] = False
+            await apply_member_access_overwrites(ch, info)
+            await interaction.response.send_message("تم إظهار الروم.", ephemeral=True)
+
+        elif act == "hide":
+            info["hidden"] = True
+            await apply_member_access_overwrites(ch, info)
+            await interaction.response.send_message("تم إخفاء الروم.", ephemeral=True)
+
+        elif act == "unlock_chat":
+            info["chat_locked"] = False
+            await apply_member_access_overwrites(ch, info)
+            await interaction.response.send_message("تم فتح دردشة الروم.", ephemeral=True)
+
+        elif act == "lock_chat":
+            info["chat_locked"] = True
+            await apply_member_access_overwrites(ch, info)
+            await interaction.response.send_message("تم قفل دردشة الروم.", ephemeral=True)
+
+        elif act == "sleep":
+            info["sleeping"] = True
+            base = strip_sleep_emoji(info.get("base_name", ch.name))
+            info["base_name"] = base
+            sleeping_name = f"{base} 🌙"[:100]
+            await ch.edit(name=sleeping_name)
+            await apply_member_access_overwrites(ch, info)
+            await interaction.response.send_message("تم تفعيل وضع السكون وإضافة 🌙 وقفل الدخول والكتابة.", ephemeral=True)
+
+        elif act == "trust":
+            await interaction.response.send_message(
+                "اختر العضو لمنحه الثقة:",
+                view=TrustSelectView(ch, interaction.user.id),
+                ephemeral=True,
+            )
+
+        elif act == "untrust":
+            await interaction.response.send_message(
+                "اختر العضو لتطبيق عدم الثقة:",
+                view=UntrustSelectView(ch, interaction.user.id),
+                ephemeral=True,
+            )
+
+        elif act == "ban":
+            await interaction.response.send_message(
+                "اختر العضو لحظر وطرده من الروم:",
+                view=BanRoomSelectView(ch, interaction.user.id),
+                ephemeral=True,
+            )
+
+        elif act == "unban":
+            await interaction.response.send_message(
+                "اختر العضو لرفع الحظر عنه:",
+                view=UnbanRoomSelectView(ch, interaction.user.id, info.get("banned_ids", set())),
+                ephemeral=True,
+            )
+
+        elif act == "invite":
+            await interaction.response.send_message(
+                "اختر العضو لإرسال الدعوة له:",
+                view=InviteSelectView(ch, interaction.user),
+                ephemeral=True,
+            )
+
+        elif act == "clear_chat":
+            await interaction.response.defer(ephemeral=True)
+            try:
+                await ch.purge(limit=100)
+            except Exception:
+                pass
+            info["panel_message_ids"] = []
+            await send_control_panel(ch, interaction.user, delete_previous=False)
+            await interaction.followup.send("تم حذف الدردشة وإعادة إرسال اللوحة.", ephemeral=True)
+
+        elif act == "mute_all":
+            muted_now = set()
+            for m in ch.members:
+                if not m.bot and m.id != info["owner_id"]:
+                    try:
+                        await m.edit(mute=True)
+                        muted_now.add(m.id)
+                    except Exception:
+                        pass
+            info["muted_ids"] = muted_now
+            await interaction.response.send_message("تم تطبيق الميوت العام على الأعضاء في الروم.", ephemeral=True)
+
+        elif act == "unmute_all":
+            for m in ch.members:
+                if not m.bot and m.id != info["owner_id"]:
+                    try:
+                        await m.edit(mute=False)
+                    except Exception:
+                        pass
+            info["muted_ids"].clear()
+            await interaction.response.send_message("تم فك الميوت عن الأعضاء في الروم.", ephemeral=True)
+
+        elif act == "info":
+            info_embed = discord.Embed(
+                title="معلومات روم sudanship",
+                description=INFO_EMBED_DESCRIPTION,
+                color=discord.Color.blurple(),
+            )
+            await interaction.response.send_message(embed=info_embed, ephemeral=True)
+
+        elif act == "staff_alert":
+            if not interaction.guild:
+                return
+            log_channel_id = alert_channels.get(interaction.guild.id)
+            if not log_channel_id:
+                await interaction.response.send_message(
+                    "لم يتم تحديد قناة الإشعارات الإدارية بعد. استخدم الأمر `-كنترول #الروم`.",
+                    ephemeral=True,
+                )
+                return
+            log_ch = interaction.guild.get_channel(log_channel_id)
+            if not isinstance(log_ch, discord.TextChannel):
+                await interaction.response.send_message("قناة الإشعارات الإدارية غير صالحة.", ephemeral=True)
+                return
+            await interaction.response.send_modal(StaffAlertModal(ch, interaction.user, log_ch))
+
+
 class RoomControlView(discord.ui.View):
-    def __init__(self, channel_id: int, owner_id: int):
+    def __init__(self, guild: discord.Guild | None, channel_id: int, owner_id: int):
         super().__init__(timeout=None)
         self.channel_id = channel_id
         self.owner_id = owner_id
+        for action_key, emoji_name, row in BUTTON_LAYOUT:
+            emoji_obj = resolve_guild_emoji(guild, emoji_name)
+            self.add_item(ControlActionButton(action_key, emoji_obj, emoji_name, row))
 
     async def _get_room_and_owner(self, interaction: discord.Interaction) -> tuple[discord.VoiceChannel | None, dict | None]:
         info = temp_rooms.get(self.channel_id)
@@ -562,216 +769,6 @@ class RoomControlView(discord.ui.View):
             await interaction.response.send_message("الروم غير متاح حالياً.", ephemeral=True)
             return None, None
         return ch, info
-
-    @discord.ui.button(label="تغيير الاسم", style=discord.ButtonStyle.secondary, row=0)
-    async def rename_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        ch, _ = await self._get_room_and_owner(interaction)
-        if ch:
-            await interaction.response.send_modal(RenameModal(ch, interaction.user.id))
-
-    @discord.ui.button(label="عدد الأعضاء", style=discord.ButtonStyle.secondary, row=0)
-    async def limit_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        ch, _ = await self._get_room_and_owner(interaction)
-        if ch:
-            await interaction.response.send_modal(LimitModal(ch, interaction.user.id))
-
-    @discord.ui.button(label="قفل الروم", style=discord.ButtonStyle.danger, row=0)
-    async def lock_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        ch, info = await self._get_room_and_owner(interaction)
-        if not ch or not info:
-            return
-        if not info.get("locked") and ch.user_limit:
-            info["saved_limit"] = ch.user_limit
-        current_count = max(1, min(99, len([m for m in ch.members if not m.bot])))
-        info["locked"] = True
-        await ch.edit(user_limit=current_count)
-        await apply_member_access_overwrites(ch, info)
-        await interaction.response.send_message(f"تم قفل الروم وتحديد العدد الحالي ({current_count}).", ephemeral=True)
-
-    @discord.ui.button(label="فتح الروم", style=discord.ButtonStyle.success, row=0)
-    async def unlock_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        ch, info = await self._get_room_and_owner(interaction)
-        if not ch or not info:
-            return
-        restored = info.get("saved_limit", 0)
-        info["locked"] = False
-        await ch.edit(user_limit=restored)
-        await apply_member_access_overwrites(ch, info)
-        await interaction.response.send_message(
-            f"تم فتح الروم وإرجاع الحد إلى: **{'غير محدد' if restored == 0 else restored}**.", ephemeral=True
-        )
-
-    @discord.ui.button(label="سكون", style=discord.ButtonStyle.secondary, row=1)
-    async def sleep_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        ch, info = await self._get_room_and_owner(interaction)
-        if not ch or not info:
-            return
-        info["sleeping"] = True
-        base = strip_sleep_emoji(info.get("base_name", ch.name))
-        info["base_name"] = base
-        sleeping_name = f"{base} 🌙"[:100]
-        await ch.edit(name=sleeping_name)
-        await apply_member_access_overwrites(ch, info)
-        await interaction.response.send_message("تم تفعيل وضع السكون وإضافة 🌙 وقفل الدخول والكتابة.", ephemeral=True)
-
-    @discord.ui.button(label="فك السكون", style=discord.ButtonStyle.success, row=1)
-    async def unsleep_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        ch, info = await self._get_room_and_owner(interaction)
-        if not ch or not info:
-            return
-        info["sleeping"] = False
-        base = strip_sleep_emoji(info.get("base_name", ch.name))
-        await ch.edit(name=base)
-        await apply_member_access_overwrites(ch, info)
-        await interaction.response.send_message("تم فك وضع السكون وإرجاع اسم الروم.", ephemeral=True)
-
-    @discord.ui.button(label="غير مرئي", style=discord.ButtonStyle.secondary, row=1)
-    async def hide_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        ch, info = await self._get_room_and_owner(interaction)
-        if not ch or not info:
-            return
-        info["hidden"] = True
-        await apply_member_access_overwrites(ch, info)
-        await interaction.response.send_message("تم إخفاء الروم.", ephemeral=True)
-
-    @discord.ui.button(label="مرئي", style=discord.ButtonStyle.secondary, row=1)
-    async def show_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        ch, info = await self._get_room_and_owner(interaction)
-        if not ch or not info:
-            return
-        info["hidden"] = False
-        await apply_member_access_overwrites(ch, info)
-        await interaction.response.send_message("تم إظهار الروم.", ephemeral=True)
-
-    @discord.ui.button(label="قفل الدردشة", style=discord.ButtonStyle.danger, row=2)
-    async def lock_chat_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        ch, info = await self._get_room_and_owner(interaction)
-        if not ch or not info:
-            return
-        info["chat_locked"] = True
-        await apply_member_access_overwrites(ch, info)
-        await interaction.response.send_message("تم قفل دردشة الروم.", ephemeral=True)
-
-    @discord.ui.button(label="فتح الدردشة", style=discord.ButtonStyle.success, row=2)
-    async def unlock_chat_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        ch, info = await self._get_room_and_owner(interaction)
-        if not ch or not info:
-            return
-        info["chat_locked"] = False
-        await apply_member_access_overwrites(ch, info)
-        await interaction.response.send_message("تم فتح دردشة الروم.", ephemeral=True)
-
-    @discord.ui.button(label="ثقة", style=discord.ButtonStyle.primary, row=2)
-    async def trust_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        ch, _ = await self._get_room_and_owner(interaction)
-        if ch:
-            await interaction.response.send_message("اختر العضو لمنحه الثقة:", view=TrustSelectView(ch, interaction.user.id), ephemeral=True)
-
-    @discord.ui.button(label="عدم ثقة", style=discord.ButtonStyle.secondary, row=2)
-    async def untrust_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        ch, _ = await self._get_room_and_owner(interaction)
-        if ch:
-            await interaction.response.send_message("اختر العضو لتطبيق عدم الثقة:", view=UntrustSelectView(ch, interaction.user.id), ephemeral=True)
-
-    @discord.ui.button(label="حظر عضو", style=discord.ButtonStyle.danger, row=3)
-    async def ban_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        ch, _ = await self._get_room_and_owner(interaction)
-        if ch:
-            await interaction.response.send_message("اختر العضو لحظر وطرده من الروم:", view=BanRoomSelectView(ch, interaction.user.id), ephemeral=True)
-
-    @discord.ui.button(label="رفع الحظر", style=discord.ButtonStyle.secondary, row=3)
-    async def unban_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        ch, info = await self._get_room_and_owner(interaction)
-        if ch and info is not None:
-            await interaction.response.send_message(
-                "اختر العضو لرفع الحظر عنه:",
-                view=UnbanRoomSelectView(ch, interaction.user.id, info.get("banned_ids", set())),
-                ephemeral=True,
-            )
-
-    @discord.ui.button(label="دعوة عضو", style=discord.ButtonStyle.primary, row=3)
-    async def invite_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        ch, _ = await self._get_room_and_owner(interaction)
-        if ch:
-            await interaction.response.send_message(
-                "اختر العضو لإرسال الدعوة له:",
-                view=InviteSelectView(ch, interaction.user),
-                ephemeral=True,
-            )
-
-    @discord.ui.button(label="حذف الدردشة", style=discord.ButtonStyle.danger, row=3)
-    async def clear_chat_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        ch, info = await self._get_room_and_owner(interaction)
-        if not ch or not info:
-            return
-        await interaction.response.defer(ephemeral=True)
-        try:
-            await ch.purge(limit=100)
-        except Exception:
-            pass
-        info["panel_message_ids"] = []
-        await send_control_panel(ch, interaction.user, delete_previous=False)
-        await interaction.followup.send("تم حذف الدردشة وإعادة إرسال اللوحة.", ephemeral=True)
-
-    @discord.ui.button(label="ميوت عام", style=discord.ButtonStyle.danger, row=4)
-    async def mute_all_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        ch, info = await self._get_room_and_owner(interaction)
-        if not ch or not info:
-            return
-        muted_now = set()
-        for m in ch.members:
-            if not m.bot and m.id != info["owner_id"]:
-                try:
-                    await m.edit(mute=True)
-                    muted_now.add(m.id)
-                except Exception:
-                    pass
-        info["muted_ids"] = muted_now
-        await interaction.response.send_message("تم تطبيق الميوت العام على الأعضاء في الروم.", ephemeral=True)
-
-    @discord.ui.button(label="فك ميوت", style=discord.ButtonStyle.success, row=4)
-    async def unmute_all_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        ch, info = await self._get_room_and_owner(interaction)
-        if not ch or not info:
-            return
-        for m in ch.members:
-            if not m.bot and m.id != info["owner_id"]:
-                try:
-                    await m.edit(mute=False)
-                except Exception:
-                    pass
-        info["muted_ids"].clear()
-        await interaction.response.send_message("تم فك الميوت عن الأعضاء في الروم.", ephemeral=True)
-
-    @discord.ui.button(label="إشعار إداري", style=discord.ButtonStyle.secondary, row=4)
-    async def staff_alert_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        ch, info = await self._get_room_and_owner(interaction)
-        if not ch or not info or not interaction.guild:
-            return
-        log_channel_id = alert_channels.get(interaction.guild.id)
-        if not log_channel_id:
-            await interaction.response.send_message(
-                "لم يتم تحديد قناة الإشعارات الإدارية بعد. استخدم الأمر `-كنترول #الروم`.",
-                ephemeral=True,
-            )
-            return
-        log_ch = interaction.guild.get_channel(log_channel_id)
-        if not isinstance(log_ch, discord.TextChannel):
-            await interaction.response.send_message("قناة الإشعارات الإدارية غير صالحة.", ephemeral=True)
-            return
-        await interaction.response.send_modal(StaffAlertModal(ch, interaction.user, log_ch))
-
-    @discord.ui.button(label="معلومات", style=discord.ButtonStyle.primary, row=4)
-    async def info_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        ch, info = await self._get_room_and_owner(interaction)
-        if not ch or not info:
-            return
-        info_embed = discord.Embed(
-            title="معلومات روم sudanship",
-            description=INFO_EMBED_DESCRIPTION,
-            color=discord.Color.blurple(),
-        )
-        await interaction.response.send_message(embed=info_embed, ephemeral=True)
 
 
 async def send_control_panel(channel: discord.VoiceChannel, owner: discord.Member, delete_previous: bool = True):
@@ -791,17 +788,24 @@ async def send_control_panel(channel: discord.VoiceChannel, owner: discord.Membe
     humans = [m for m in channel.members if not m.bot]
     profile_buf = await render_profile_box(owner, humans)
 
-    files = []
+    # إرسال الصور مرتبة تحت بعض في رسائل منفصلة بنفس ترتيب الصورة الثالثة
+    sent_ids: list[int] = []
     if os.path.exists(BANNER_PATH):
-        files.append(discord.File(BANNER_PATH, filename="control_banner.png"))
-    files.append(discord.File(profile_buf, filename="profile_box_live.png"))
-    if os.path.exists(GUIDE_PANEL_PATH):
-        files.append(discord.File(GUIDE_PANEL_PATH, filename="guide_panel.png"))
+        m1 = await channel.send(file=discord.File(BANNER_PATH, filename="control_banner.png"))
+        sent_ids.append(m1.id)
 
-    view = RoomControlView(channel.id, owner.id)
-    msg_files = await channel.send(files=files)
+    m2 = await channel.send(file=discord.File(profile_buf, filename="profile_box_live.png"))
+    sent_ids.append(m2.id)
+
+    if os.path.exists(GUIDE_PANEL_PATH):
+        m3 = await channel.send(file=discord.File(GUIDE_PANEL_PATH, filename="guide_panel.png"))
+        sent_ids.append(m3.id)
+
+    view = RoomControlView(channel.guild, channel.id, owner.id)
     msg_view = await channel.send(view=view)
-    info["panel_message_ids"] = [msg_files.id, msg_view.id]
+    sent_ids.append(msg_view.id)
+
+    info["panel_message_ids"] = sent_ids
     temp_rooms[channel.id] = info
 
 
