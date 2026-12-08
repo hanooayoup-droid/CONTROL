@@ -17,9 +17,9 @@ intents.message_content = True
 bot = commands.Bot(command_prefix="-", intents=intents)
 
 ASSETS_DIR = "assets"
-BANNER_PATH = os.path.join(ASSETS_DIR, "control_banner.png.jpeg")
-PROFILE_BOX_PATH = os.path.join(ASSETS_DIR, "profile_box.png.jpeg")
-GUIDE_PANEL_PATH = os.path.join(ASSETS_DIR, "guide_panel.png.jpeg")
+BANNER_PATH = os.path.join(ASSETS_DIR, "control_banner.png.jpg")
+PROFILE_BOX_PATH = os.path.join(ASSETS_DIR, "profile_box.png.jpg")
+GUIDE_PANEL_PATH = os.path.join(ASSETS_DIR, "guide_panel.png.jpg")
 
 CREATE_ROOM_CHANNEL_ID = int(os.getenv("CREATE_ROOM_CHANNEL_ID", "1579726582522847302"))
 CREATE_ROOM_NAMES = {"create room", "join to create", "كريت روم", "انشاء روم"}
@@ -73,7 +73,10 @@ async def fetch_avatar(session: aiohttp.ClientSession, member: discord.Member) -
 
 
 async def render_profile_box(owner: discord.Member, members: list[discord.Member]) -> io.BytesIO:
-    base = Image.open(PROFILE_BOX_PATH).convert("RGBA")
+    if os.path.exists(PROFILE_BOX_PATH):
+        base = Image.open(PROFILE_BOX_PATH).convert("RGBA")
+    else:
+        base = Image.new("RGBA", (900, 320), (24, 26, 32, 255))
     w, h = base.size
 
     ordered: list[discord.Member] = [owner]
