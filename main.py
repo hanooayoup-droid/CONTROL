@@ -1,0 +1,939 @@
+import asyncio
+from datetime import datetime
+import io
+import os
+import re
+import discord
+from discord.ext import commands
+from PIL import Image, ImageDraw
+import aiohttp
+
+intents = discord.Intents.default()
+intents.guilds = True
+intents.members = True
+intents.voice_states = True
+intents.message_content = True
+
+bot = commands.Bot(command_prefix="-", intents=intents)
+
+ASSETS_DIR = "assets"
+BANNER_PATH = os.path.join(ASSETS_DIR, "control_banner.png.jpeg")
+PROFILE_BOX_PATH = os.path.join(ASSETS_DIR, "profile_box.png.jpeg")
+GUIDE_PANEL_PATH = os.path.join(ASSETS_DIR, "guide_panel.png.jpeg")
+
+CREATE_ROOM_CHANNEL_ID = int(os.getenv("CREATE_ROOM_CHANNEL_ID", "1579726582522847302"))
+CREATE_ROOM_NAMES = {"create room", "join to create", "كريت روم", "انشاء روم"}
+
+# guild_id -> log_channel_id (يتم ضبطه بأمر -كنترول)
+alert_channels: dict[int, int] = {}
+
+# room_id -> بيانات الروم المؤقت
+temp_rooms: dict[int, dict] = {}
+
+INFO_EMBED_DESCRIPTION = (
+    "مرحبا بك يا عضو sudanship انرتنا دار ديارك🤍\n"
+    "الروم خاص بك  والادارة ليس لديها شأن او دخل بي اعتراض الاخرين وتحمل كل مسؤلية خاصه بك في الروم نرجو الاحترام منك \n"
+    "وسوف يكون شكر الجزيل اذا انك ستكون اداري مع الاخرين برومك الخاص وتعامل كما تريد ولكن اهمها الاخلاق الاداري يكون إن احترام النفس أول دلائل الحياة والاحترام ليس مجرد حلية، بل حارس للفضيلة\n"
+    "وشاركنا اي عطل في البوت في اشعار اداري وشكرا لك \n\n"
+    "نمتني لك التوفيق\n\n"
+    "ادارة:sudanship"
+)
+
+
+def exact_member_name(name: str) -> str:
+    """إرجاع اسم العضو كما هو بدون زيادة حروف أو تعديل غير ضروري"""
+    trimmed = name.strip()
+    return trimmed[:100] if trimmed else name[:100]
+
+
+def strip_sleep_emoji(name: str) -> str:
+    return name.replace("🌙", "").strip() or "Room"
+
+
+def make_circle_avatar(avatar_bytes: bytes, size: int) -> Image.Image:
+    with Image.open(io.BytesIO(avatar_bytes)).convert("RGBA") as img:
+        img = img.resize((size, size), Image.Resampling.LANCZOS)
+        mask = Image.new("L", (size, size), 0)
+        draw = ImageDraw.Draw(mask)
+        draw.ellipse((0, 0, size, size), fill=255)
+        out = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+        out.paste(img, (0, 0), mask)
+        return out
+
+
+async def fetch_avatar(session: aiohttp.ClientSession, member: discord.Member) -> bytes | None:
+    try:
+        url = member.display_avatar.with_size(256).url
+        async with session.get(url) as resp:
+            if resp.status == 200:
+                return await resp.read()
+    except Exception:
+        pass
+    return None
+
+
+async def render_profile_box(owner: discord.Member, members: list[discord.Member]) -> io.BytesIO:
+    base = Image.open(PROFILE_BOX_PATH).convert("RGBA")
+    w, h = base.size
+
+    ordered: list[discord.Member] = [owner]
+    for m in members:
+        if not m.bot and m.id != owner.id and len(ordered) < 11:
+            ordered.append(m)
+
+    owner_size = max(70, min(140, int(h * 0.34)))
+    member_size = max(48, min(95, int(h * 0.22)))
+    gap = max(12, int(member_size * 0.22))
+
+    owner_x = max(24, int(w * 0.05))
+    owner_y = (h - owner_size) // 2
+
+    grid_x = owner_x + owner_size + gap * 2
+    cols, rows = 5, 2
+    grid_y = (h - (rows * member_size + (rows - 1) * gap)) // 2
+
+    async with aiohttp.ClientSession() as session:
+        for idx, person in enumerate(ordered):
+            raw = await fetch_avatar(session, person)
+            if not raw:
+                continue
+            if idx == 0:
+                circle = make_circle_avatar(raw, owner_size)
+                base.paste(circle, (owner_x, owner_y), circle)
+            else:
+                m_idx = idx - 1
+                r = m_idx // cols
+                c = m_idx % cols
+                x = grid_x + c * (member_size + gap)
+                y = grid_y + r * (member_size + gap)
+                if x + member_size <= w and y + member_size <= h:
+                    circle = make_circle_avatar(raw, member_size)
+                    base.paste(circle, (x, y), circle)
+
+    buf = io.BytesIO()
+    base.save(buf, format="PNG")
+    buf.seek(0)
+    return buf
+
+
+async def apply_member_access_overwrites(channel: discord.VoiceChannel, info: dict):
+    guild = channel.guild
+    default_role = guild.default_role
+    sleeping = info.get("sleeping", False)
+    locked = info.get("locked", False)
+    hidden = info.get("hidden", False)
+    chat_locked = info.get("chat_locked", False)
+
+    base_ow = channel.overwrites_for(default_role)
+    base_ow.view_channel = False if hidden else True
+    base_ow.connect = False if (sleeping or locked) else True
+    base_ow.send_messages = False if (sleeping or chat_locked) else True
+    await channel.set_permissions(default_role, overwrite=base_ow)
+
+    # ضمان بقاء صلاحيات صاحب الروم كاملة داخل رومه
+    owner = guild.get_member(info.get("owner_id", 0))
+    if owner:
+        owner_ow = channel.overwrites_for(owner)
+        owner_ow.view_channel = True
+        owner_ow.connect = True
+        owner_ow.send_messages = True
+        owner_ow.manage_channels = True
+        owner_ow.move_members = True
+        owner_ow.mute_members = True
+        owner_ow.deafen_members = True
+        await channel.set_permissions(owner, overwrite=owner_ow)
+
+    for uid in info.get("banned_ids", set()):
+        member = guild.get_member(uid)
+        if member:
+            ow = channel.overwrites_for(member)
+            ow.connect = False
+            ow.view_channel = False
+            await channel.set_permissions(member, overwrite=ow)
+
+    for uid in info.get("untrusted_ids", set()):
+        member = guild.get_member(uid)
+        if member:
+            ow = channel.overwrites_for(member)
+            ow.connect = False
+            await channel.set_permissions(member, overwrite=ow)
+
+    for uid in info.get("trusted_ids", set()):
+        if uid in info.get("banned_ids", set()) or uid in info.get("untrusted_ids", set()):
+            continue
+        member = guild.get_member(uid)
+        if member:
+            ow = channel.overwrites_for(member)
+            ow.connect = True
+            ow.view_channel = True
+            await channel.set_permissions(member, overwrite=ow)
+
+
+class DismissView(discord.ui.View):
+    def __init__(self, owner_id: int):
+        super().__init__(timeout=300)
+        self.owner_id = owner_id
+
+    @discord.ui.button(label="Dismiss message", style=discord.ButtonStyle.secondary)
+    async def dismiss_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message("هذه الرسالة خاصة بصاحب الروم فقط.", ephemeral=True)
+            return
+        await interaction.response.edit_message(content="تم إغلاق الرسالة.", embed=None, view=None)
+
+
+class StaffLogDecisionView(discord.ui.View):
+    def __init__(self, guild_id: int, channel_id: int, requester_id: int, reason: str):
+        super().__init__(timeout=None)
+        self.guild_id = guild_id
+        self.channel_id = channel_id
+        self.requester_id = requester_id
+        self.reason = reason
+
+    async def _send_status_to_owner(self, interaction: discord.Interaction, status_text: str):
+        guild = bot.get_guild(self.guild_id)
+        if not guild:
+            return
+        room_ch = guild.get_channel(self.channel_id)
+        owner = guild.get_member(self.requester_id)
+        if isinstance(room_ch, discord.VoiceChannel) and owner:
+            try:
+                await room_ch.send(
+                    f"{owner.mention} {status_text}",
+                    view=DismissView(owner.id),
+                    delete_after=120,
+                )
+            except Exception:
+                pass
+
+    @discord.ui.button(label="تأكيد الإشعار", style=discord.ButtonStyle.success)
+    async def confirm_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        embed = interaction.message.embeds[0] if interaction.message and interaction.message.embeds else None
+        if embed:
+            embed.color = discord.Color.green()
+            embed.add_field(name="الحالة", value=f"تم التأكيد بواسطة {interaction.user.mention}", inline=False)
+        for item in self.children:
+            item.disabled = True
+        await interaction.response.edit_message(embed=embed, view=self)
+        await self._send_status_to_owner(interaction, "تمت موافقة طلبك انتظر إداري")
+
+    @discord.ui.button(label="إلغاء الإشعار", style=discord.ButtonStyle.danger)
+    async def cancel_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        embed = interaction.message.embeds[0] if interaction.message and interaction.message.embeds else None
+        if embed:
+            embed.color = discord.Color.red()
+            embed.add_field(name="الحالة", value=f"تم الإلغاء بواسطة {interaction.user.mention}", inline=False)
+        for item in self.children:
+            item.disabled = True
+        await interaction.response.edit_message(embed=embed, view=self)
+        await self._send_status_to_owner(interaction, "طلبك تم إلغاؤه")
+
+
+class StaffAlertModal(discord.ui.Modal, title="إشعار إداري"):
+    reason_input = discord.ui.TextInput(
+        label="اكتب السبب",
+        placeholder="اشرح سبب طلب الدعم الإداري باختصار...",
+        style=discord.TextStyle.paragraph,
+        min_length=2,
+        max_length=1000,
+        required=True,
+    )
+
+    def __init__(self, channel: discord.VoiceChannel, owner: discord.Member, log_channel: discord.TextChannel):
+        super().__init__()
+        self.channel = channel
+        self.owner = owner
+        self.log_channel = log_channel
+
+    async def on_submit(self, interaction: discord.Interaction):
+        now_str = datetime.now().strftime("%I:%M:%S %p")
+        reason_text = self.reason_input.value.strip()
+
+        log_embed = discord.Embed(title="تفاصيل الإشعار الإداري", color=discord.Color.gold())
+        log_embed.add_field(name="السبب", value=reason_text, inline=False)
+        log_embed.add_field(name="الساعة", value=now_str, inline=True)
+        log_embed.add_field(name="الروم", value=f"{self.channel.name} (`{self.channel.id}`)", inline=True)
+
+        decision_view = StaffLogDecisionView(
+            guild_id=self.channel.guild.id,
+            channel_id=self.channel.id,
+            requester_id=self.owner.id,
+            reason=reason_text,
+        )
+
+        await self.log_channel.send(
+            content=f"أرسل العضو في رومه الخاص {self.owner.mention}",
+            embed=log_embed,
+            view=decision_view,
+        )
+
+        await interaction.response.send_message(
+            f"{self.owner.mention} انتظر إداري سوف يكون معك خلال دقائق إذا وافقوا لطلبك.",
+            view=DismissView(self.owner.id),
+            ephemeral=True,
+        )
+
+
+class RenameModal(discord.ui.Modal, title="تغيير اسم الروم"):
+    new_name = discord.ui.TextInput(
+        label="الاسم الجديد للروم",
+        placeholder="اكتب الاسم الجديد...",
+        min_length=1,
+        max_length=100,
+        required=True,
+    )
+
+    def __init__(self, channel: discord.VoiceChannel, owner_id: int):
+        super().__init__()
+        self.channel = channel
+        self.owner_id = owner_id
+
+    async def on_submit(self, interaction: discord.Interaction):
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message("هذا الخيار لصاحب الروم فقط.", ephemeral=True)
+            return
+        info = temp_rooms.get(self.channel.id, {})
+        clean = exact_member_name(self.new_name.value)
+        if info.get("sleeping") and "🌙" not in clean:
+            clean = f"{clean} 🌙"[:100]
+        await self.channel.edit(name=clean)
+        info["base_name"] = strip_sleep_emoji(clean)
+        temp_rooms[self.channel.id] = info
+        await interaction.response.send_message(f"تم تحديث اسم الروم إلى: **{clean}**", ephemeral=True)
+
+
+class LimitModal(discord.ui.Modal, title="تحديد عدد الأعضاء"):
+    limit_input = discord.ui.TextInput(
+        label="اكتب العدد المطلوب (من 1 إلى 4000)",
+        placeholder="مثال: 10",
+        min_length=1,
+        max_length=4,
+        required=True,
+    )
+
+    def __init__(self, channel: discord.VoiceChannel, owner_id: int):
+        super().__init__()
+        self.channel = channel
+        self.owner_id = owner_id
+
+    async def on_submit(self, interaction: discord.Interaction):
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message("هذا الخيار لصاحب الروم فقط.", ephemeral=True)
+            return
+        raw = self.limit_input.value.strip()
+        if not raw.isdigit():
+            await interaction.response.send_message("يرجى إدخال رقم صحيح.", ephemeral=True)
+            return
+        num = int(raw)
+        if num < 1:
+            await interaction.response.send_message("الحد الأدنى هو 1.", ephemeral=True)
+            return
+        discord_limit = min(99, num)
+        await self.channel.edit(user_limit=discord_limit)
+        info = temp_rooms.get(self.channel.id, {})
+        info["saved_limit"] = discord_limit
+        info["locked"] = False
+        temp_rooms[self.channel.id] = info
+        await apply_member_access_overwrites(self.channel, info)
+        note = " (تم ضبطه على 99 كحد أقصى في ديسكورد)" if num > 99 else ""
+        await interaction.response.send_message(f"تم ضبط حد الأعضاء على **{discord_limit}**{note}.", ephemeral=True)
+
+
+class TrustSelectView(discord.ui.View):
+    def __init__(self, channel: discord.VoiceChannel, owner_id: int):
+        super().__init__(timeout=120)
+        self.channel = channel
+        self.owner_id = owner_id
+
+        select = discord.ui.UserSelect(
+            placeholder="ابحث واختر عضواً لإعطائه ثقة لدخول الروم...",
+            min_values=1,
+            max_values=1,
+        )
+        select.callback = self.on_select
+        self.add_item(select)
+
+    async def on_select(self, interaction: discord.Interaction):
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message("لصاحب الروم فقط.", ephemeral=True)
+            return
+        uid = int(interaction.data["values"][0])
+        info = temp_rooms.get(self.channel.id)
+        if not info:
+            return
+        info["trusted_ids"].add(uid)
+        info["untrusted_ids"].discard(uid)
+        await apply_member_access_overwrites(self.channel, info)
+        await interaction.response.send_message(f"تم إعطاء الثقة للعضو <@{uid}>.", ephemeral=True)
+
+
+class UntrustSelectView(discord.ui.View):
+    def __init__(self, channel: discord.VoiceChannel, owner_id: int):
+        super().__init__(timeout=120)
+        self.channel = channel
+        self.owner_id = owner_id
+
+        select = discord.ui.UserSelect(
+            placeholder="اختر عضواً لمنعه من الدخول (عدم ثقة)...",
+            min_values=1,
+            max_values=1,
+        )
+        select.callback = self.on_select
+        self.add_item(select)
+
+    async def on_select(self, interaction: discord.Interaction):
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message("لصاحب الروم فقط.", ephemeral=True)
+            return
+        uid = int(interaction.data["values"][0])
+        if uid == self.owner_id:
+            await interaction.response.send_message("لا يمكن تطبيق عدم الثقة على صاحب الروم.", ephemeral=True)
+            return
+        info = temp_rooms.get(self.channel.id)
+        if not info:
+            return
+        info["untrusted_ids"].add(uid)
+        info["trusted_ids"].discard(uid)
+        member = self.channel.guild.get_member(uid)
+        if member and member.voice and member.voice.channel and member.voice.channel.id == self.channel.id:
+            try:
+                await member.move_to(None)
+            except Exception:
+                pass
+        await apply_member_access_overwrites(self.channel, info)
+        await interaction.response.send_message(f"تم تطبيق عدم الثقة على <@{uid}> ومنعه من الدخول.", ephemeral=True)
+
+
+class BanRoomSelectView(discord.ui.View):
+    def __init__(self, channel: discord.VoiceChannel, owner_id: int):
+        super().__init__(timeout=120)
+        self.channel = channel
+        self.owner_id = owner_id
+        self.selected_uid: int | None = None
+
+        options = []
+        for m in channel.members:
+            if not m.bot and m.id != owner_id:
+                options.append(discord.SelectOption(label=exact_member_name(m.display_name), value=str(m.id)))
+
+        if not options:
+            options.append(discord.SelectOption(label="لا يوجد أعضاء آخرون في الروم", value="none"))
+
+        self.select = discord.ui.Select(placeholder="اختر عضواً من الموجودين في الروم...", options=options[:25])
+        self.select.callback = self.on_choose
+        self.add_item(self.select)
+
+    async def on_choose(self, interaction: discord.Interaction):
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message("لصاحب الروم فقط.", ephemeral=True)
+            return
+        val = self.select.values[0]
+        if val == "none":
+            await interaction.response.send_message("لا يوجد عضو محدد.", ephemeral=True)
+            return
+        self.selected_uid = int(val)
+        confirm_btn = discord.ui.Button(label="تأكيد الحظر والطرد", style=discord.ButtonStyle.danger)
+        confirm_btn.callback = self.on_confirm
+        view = discord.ui.View(timeout=60)
+        view.add_item(confirm_btn)
+        await interaction.response.send_message(
+            f"هل أنت متأكد من طرد وحظر <@{self.selected_uid}> من الروم؟",
+            view=view,
+            ephemeral=True,
+        )
+
+    async def on_confirm(self, interaction: discord.Interaction):
+        if interaction.user.id != self.owner_id or not self.selected_uid:
+            return
+        uid = self.selected_uid
+        info = temp_rooms.get(self.channel.id)
+        if not info:
+            return
+        info["banned_ids"].add(uid)
+        info["trusted_ids"].discard(uid)
+        member = self.channel.guild.get_member(uid)
+        if member and member.voice and member.voice.channel and member.voice.channel.id == self.channel.id:
+            try:
+                await member.move_to(None)
+            except Exception:
+                pass
+        await apply_member_access_overwrites(self.channel, info)
+        await interaction.response.send_message(f"تم فصل وحظر <@{uid}> من الروم.", ephemeral=True)
+
+
+class UnbanRoomSelectView(discord.ui.View):
+    def __init__(self, channel: discord.VoiceChannel, owner_id: int, banned_ids: set[int]):
+        super().__init__(timeout=120)
+        self.channel = channel
+        self.owner_id = owner_id
+
+        options = []
+        for uid in banned_ids:
+            m = channel.guild.get_member(uid)
+            label = exact_member_name(m.display_name) if m else f"User {uid}"
+            options.append(discord.SelectOption(label=label, value=str(uid)))
+
+        if not options:
+            options.append(discord.SelectOption(label="قائمة المحظورين فارغة", value="none"))
+
+        select = discord.ui.Select(placeholder="اختر عضواً لرفع الحظر عنه...", options=options[:25])
+        select.callback = self.on_unban
+        self.add_item(select)
+
+    async def on_unban(self, interaction: discord.Interaction):
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message("لصاحب الروم فقط.", ephemeral=True)
+            return
+        val = interaction.data["values"][0]
+        if val == "none":
+            await interaction.response.send_message("لا يوجد أعضاء محظورون.", ephemeral=True)
+            return
+        uid = int(val)
+        info = temp_rooms.get(self.channel.id)
+        if not info:
+            return
+        info["banned_ids"].discard(uid)
+        member = self.channel.guild.get_member(uid)
+        if member:
+            try:
+                await self.channel.set_permissions(member, overwrite=None)
+            except Exception:
+                pass
+        await apply_member_access_overwrites(self.channel, info)
+        await interaction.response.send_message(f"تم رفع الحظر عن <@{uid}>.", ephemeral=True)
+
+
+class InviteSelectView(discord.ui.View):
+    def __init__(self, channel: discord.VoiceChannel, owner: discord.Member):
+        super().__init__(timeout=120)
+        self.channel = channel
+        self.owner = owner
+
+        select = discord.ui.UserSelect(
+            placeholder="ابحث واختر عضواً لدعوته إلى الروم...",
+            min_values=1,
+            max_values=1,
+        )
+        select.callback = self.on_invite
+        self.add_item(select)
+
+    async def on_invite(self, interaction: discord.Interaction):
+        if interaction.user.id != self.owner.id:
+            await interaction.response.send_message("لصاحب الروم فقط.", ephemeral=True)
+            return
+        uid = int(interaction.data["values"][0])
+        target = self.channel.guild.get_member(uid)
+        if not target:
+            await interaction.response.send_message("العضو غير موجود في السيرفر.", ephemeral=True)
+            return
+
+        invite_text = (
+            f"العضو {self.owner.mention} يدعوك في روم {self.channel.name} "
+            f"انضم له في سيرفر sudanship"
+        )
+        try:
+            await target.send(invite_text)
+            await interaction.response.send_message(f"تم إرسال الدعوة في الخاص إلى {target.mention}.", ephemeral=True)
+        except Exception:
+            await interaction.response.send_message(
+                f"{self.owner.mention} هذا العضو حسابه مغلق ({target.mention}).",
+                view=DismissView(self.owner.id),
+                ephemeral=True,
+            )
+
+
+class RoomControlView(discord.ui.View):
+    def __init__(self, channel_id: int, owner_id: int):
+        super().__init__(timeout=None)
+        self.channel_id = channel_id
+        self.owner_id = owner_id
+
+    async def _get_room_and_owner(self, interaction: discord.Interaction) -> tuple[discord.VoiceChannel | None, dict | None]:
+        info = temp_rooms.get(self.channel_id)
+        current_owner = info["owner_id"] if info else self.owner_id
+        if interaction.user.id != current_owner:
+            await interaction.response.send_message("هذا التحكم خاص بصاحب الروم فقط.", ephemeral=True)
+            return None, None
+        ch = interaction.guild.get_channel(self.channel_id) if interaction.guild else None
+        if not isinstance(ch, discord.VoiceChannel) or not info:
+            await interaction.response.send_message("الروم غير متاح حالياً.", ephemeral=True)
+            return None, None
+        return ch, info
+
+    @discord.ui.button(label="تغيير الاسم", style=discord.ButtonStyle.secondary, row=0)
+    async def rename_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        ch, _ = await self._get_room_and_owner(interaction)
+        if ch:
+            await interaction.response.send_modal(RenameModal(ch, interaction.user.id))
+
+    @discord.ui.button(label="عدد الأعضاء", style=discord.ButtonStyle.secondary, row=0)
+    async def limit_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        ch, _ = await self._get_room_and_owner(interaction)
+        if ch:
+            await interaction.response.send_modal(LimitModal(ch, interaction.user.id))
+
+    @discord.ui.button(label="قفل الروم", style=discord.ButtonStyle.danger, row=0)
+    async def lock_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        ch, info = await self._get_room_and_owner(interaction)
+        if not ch or not info:
+            return
+        if not info.get("locked") and ch.user_limit:
+            info["saved_limit"] = ch.user_limit
+        current_count = max(1, min(99, len([m for m in ch.members if not m.bot])))
+        info["locked"] = True
+        await ch.edit(user_limit=current_count)
+        await apply_member_access_overwrites(ch, info)
+        await interaction.response.send_message(f"تم قفل الروم وتحديد العدد الحالي ({current_count}).", ephemeral=True)
+
+    @discord.ui.button(label="فتح الروم", style=discord.ButtonStyle.success, row=0)
+    async def unlock_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        ch, info = await self._get_room_and_owner(interaction)
+        if not ch or not info:
+            return
+        restored = info.get("saved_limit", 0)
+        info["locked"] = False
+        await ch.edit(user_limit=restored)
+        await apply_member_access_overwrites(ch, info)
+        await interaction.response.send_message(
+            f"تم فتح الروم وإرجاع الحد إلى: **{'غير محدد' if restored == 0 else restored}**.", ephemeral=True
+        )
+
+    @discord.ui.button(label="سكون", style=discord.ButtonStyle.secondary, row=1)
+    async def sleep_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        ch, info = await self._get_room_and_owner(interaction)
+        if not ch or not info:
+            return
+        info["sleeping"] = True
+        base = strip_sleep_emoji(info.get("base_name", ch.name))
+        info["base_name"] = base
+        sleeping_name = f"{base} 🌙"[:100]
+        await ch.edit(name=sleeping_name)
+        await apply_member_access_overwrites(ch, info)
+        await interaction.response.send_message("تم تفعيل وضع السكون وإضافة 🌙 وقفل الدخول والكتابة.", ephemeral=True)
+
+    @discord.ui.button(label="فك السكون", style=discord.ButtonStyle.success, row=1)
+    async def unsleep_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        ch, info = await self._get_room_and_owner(interaction)
+        if not ch or not info:
+            return
+        info["sleeping"] = False
+        base = strip_sleep_emoji(info.get("base_name", ch.name))
+        await ch.edit(name=base)
+        await apply_member_access_overwrites(ch, info)
+        await interaction.response.send_message("تم فك وضع السكون وإرجاع اسم الروم.", ephemeral=True)
+
+    @discord.ui.button(label="غير مرئي", style=discord.ButtonStyle.secondary, row=1)
+    async def hide_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        ch, info = await self._get_room_and_owner(interaction)
+        if not ch or not info:
+            return
+        info["hidden"] = True
+        await apply_member_access_overwrites(ch, info)
+        await interaction.response.send_message("تم إخفاء الروم.", ephemeral=True)
+
+    @discord.ui.button(label="مرئي", style=discord.ButtonStyle.secondary, row=1)
+    async def show_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        ch, info = await self._get_room_and_owner(interaction)
+        if not ch or not info:
+            return
+        info["hidden"] = False
+        await apply_member_access_overwrites(ch, info)
+        await interaction.response.send_message("تم إظهار الروم.", ephemeral=True)
+
+    @discord.ui.button(label="قفل الدردشة", style=discord.ButtonStyle.danger, row=2)
+    async def lock_chat_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        ch, info = await self._get_room_and_owner(interaction)
+        if not ch or not info:
+            return
+        info["chat_locked"] = True
+        await apply_member_access_overwrites(ch, info)
+        await interaction.response.send_message("تم قفل دردشة الروم.", ephemeral=True)
+
+    @discord.ui.button(label="فتح الدردشة", style=discord.ButtonStyle.success, row=2)
+    async def unlock_chat_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        ch, info = await self._get_room_and_owner(interaction)
+        if not ch or not info:
+            return
+        info["chat_locked"] = False
+        await apply_member_access_overwrites(ch, info)
+        await interaction.response.send_message("تم فتح دردشة الروم.", ephemeral=True)
+
+    @discord.ui.button(label="ثقة", style=discord.ButtonStyle.primary, row=2)
+    async def trust_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        ch, _ = await self._get_room_and_owner(interaction)
+        if ch:
+            await interaction.response.send_message("اختر العضو لمنحه الثقة:", view=TrustSelectView(ch, interaction.user.id), ephemeral=True)
+
+    @discord.ui.button(label="عدم ثقة", style=discord.ButtonStyle.secondary, row=2)
+    async def untrust_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        ch, _ = await self._get_room_and_owner(interaction)
+        if ch:
+            await interaction.response.send_message("اختر العضو لتطبيق عدم الثقة:", view=UntrustSelectView(ch, interaction.user.id), ephemeral=True)
+
+    @discord.ui.button(label="حظر عضو", style=discord.ButtonStyle.danger, row=3)
+    async def ban_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        ch, _ = await self._get_room_and_owner(interaction)
+        if ch:
+            await interaction.response.send_message("اختر العضو لحظر وطرده من الروم:", view=BanRoomSelectView(ch, interaction.user.id), ephemeral=True)
+
+    @discord.ui.button(label="رفع الحظر", style=discord.ButtonStyle.secondary, row=3)
+    async def unban_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        ch, info = await self._get_room_and_owner(interaction)
+        if ch and info is not None:
+            await interaction.response.send_message(
+                "اختر العضو لرفع الحظر عنه:",
+                view=UnbanRoomSelectView(ch, interaction.user.id, info.get("banned_ids", set())),
+                ephemeral=True,
+            )
+
+    @discord.ui.button(label="دعوة عضو", style=discord.ButtonStyle.primary, row=3)
+    async def invite_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        ch, _ = await self._get_room_and_owner(interaction)
+        if ch:
+            await interaction.response.send_message(
+                "اختر العضو لإرسال الدعوة له:",
+                view=InviteSelectView(ch, interaction.user),
+                ephemeral=True,
+            )
+
+    @discord.ui.button(label="حذف الدردشة", style=discord.ButtonStyle.danger, row=3)
+    async def clear_chat_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        ch, info = await self._get_room_and_owner(interaction)
+        if not ch or not info:
+            return
+        await interaction.response.defer(ephemeral=True)
+        try:
+            await ch.purge(limit=100)
+        except Exception:
+            pass
+        info["panel_message_ids"] = []
+        await send_control_panel(ch, interaction.user, delete_previous=False)
+        await interaction.followup.send("تم حذف الدردشة وإعادة إرسال اللوحة.", ephemeral=True)
+
+    @discord.ui.button(label="ميوت عام", style=discord.ButtonStyle.danger, row=4)
+    async def mute_all_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        ch, info = await self._get_room_and_owner(interaction)
+        if not ch or not info:
+            return
+        muted_now = set()
+        for m in ch.members:
+            if not m.bot and m.id != info["owner_id"]:
+                try:
+                    await m.edit(mute=True)
+                    muted_now.add(m.id)
+                except Exception:
+                    pass
+        info["muted_ids"] = muted_now
+        await interaction.response.send_message("تم تطبيق الميوت العام على الأعضاء في الروم.", ephemeral=True)
+
+    @discord.ui.button(label="فك ميوت", style=discord.ButtonStyle.success, row=4)
+    async def unmute_all_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        ch, info = await self._get_room_and_owner(interaction)
+        if not ch or not info:
+            return
+        for m in ch.members:
+            if not m.bot and m.id != info["owner_id"]:
+                try:
+                    await m.edit(mute=False)
+                except Exception:
+                    pass
+        info["muted_ids"].clear()
+        await interaction.response.send_message("تم فك الميوت عن الأعضاء في الروم.", ephemeral=True)
+
+    @discord.ui.button(label="إشعار إداري", style=discord.ButtonStyle.secondary, row=4)
+    async def staff_alert_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        ch, info = await self._get_room_and_owner(interaction)
+        if not ch or not info or not interaction.guild:
+            return
+        log_channel_id = alert_channels.get(interaction.guild.id)
+        if not log_channel_id:
+            await interaction.response.send_message(
+                "لم يتم تحديد قناة الإشعارات الإدارية بعد. استخدم الأمر `-كنترول #الروم`.",
+                ephemeral=True,
+            )
+            return
+        log_ch = interaction.guild.get_channel(log_channel_id)
+        if not isinstance(log_ch, discord.TextChannel):
+            await interaction.response.send_message("قناة الإشعارات الإدارية غير صالحة.", ephemeral=True)
+            return
+        await interaction.response.send_modal(StaffAlertModal(ch, interaction.user, log_ch))
+
+    @discord.ui.button(label="معلومات", style=discord.ButtonStyle.primary, row=4)
+    async def info_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        ch, info = await self._get_room_and_owner(interaction)
+        if not ch or not info:
+            return
+        info_embed = discord.Embed(
+            title="معلومات روم sudanship",
+            description=INFO_EMBED_DESCRIPTION,
+            color=discord.Color.blurple(),
+        )
+        await interaction.response.send_message(embed=info_embed, ephemeral=True)
+
+
+async def send_control_panel(channel: discord.VoiceChannel, owner: discord.Member, delete_previous: bool = True):
+    info = temp_rooms.get(channel.id)
+    if not info:
+        return
+
+    if delete_previous:
+        for msg_id in info.get("panel_message_ids", []):
+            try:
+                old_msg = await channel.fetch_message(msg_id)
+                await old_msg.delete()
+            except Exception:
+                pass
+        info["panel_message_ids"] = []
+
+    humans = [m for m in channel.members if not m.bot]
+    profile_buf = await render_profile_box(owner, humans)
+
+    files = []
+    if os.path.exists(BANNER_PATH):
+        files.append(discord.File(BANNER_PATH, filename="control_banner.png"))
+    files.append(discord.File(profile_buf, filename="profile_box_live.png"))
+    if os.path.exists(GUIDE_PANEL_PATH):
+        files.append(discord.File(GUIDE_PANEL_PATH, filename="guide_panel.png"))
+
+    view = RoomControlView(channel.id, owner.id)
+    msg_files = await channel.send(files=files)
+    msg_view = await channel.send(view=view)
+    info["panel_message_ids"] = [msg_files.id, msg_view.id]
+    temp_rooms[channel.id] = info
+
+
+async def room_refresh_loop(channel_id: int):
+    await asyncio.sleep(2.5)
+    while channel_id in temp_rooms:
+        info = temp_rooms.get(channel_id)
+        if not info:
+            break
+        guild = bot.get_guild(info["guild_id"])
+        if not guild:
+            break
+        channel = guild.get_channel(channel_id)
+        if not isinstance(channel, discord.VoiceChannel):
+            temp_rooms.pop(channel_id, None)
+            break
+
+        humans = [m for m in channel.members if not m.bot]
+        if len(humans) == 0:
+            temp_rooms.pop(channel_id, None)
+            try:
+                await channel.delete(reason="Voice room empty")
+            except Exception:
+                pass
+            break
+
+        owner = guild.get_member(info["owner_id"]) or humans[0]
+        if info.get("dirty", False):
+            info["dirty"] = False
+            await send_control_panel(channel, owner, delete_previous=True)
+
+        await asyncio.sleep(2.5)
+
+
+def is_create_room_channel(channel: discord.abc.GuildChannel | None) -> bool:
+    if not isinstance(channel, discord.VoiceChannel):
+        return False
+    if CREATE_ROOM_CHANNEL_ID and channel.id == CREATE_ROOM_CHANNEL_ID:
+        return True
+    return channel.name.strip().lower() in CREATE_ROOM_NAMES
+
+
+@bot.command(name="كنترول")
+@commands.has_permissions(administrator=True)
+async def set_control_log(ctx: commands.Context, channel: discord.TextChannel | None = None):
+    target_ch = channel or ctx.channel
+    alert_channels[ctx.guild.id] = target_ch.id
+    await ctx.send(f"تم تعيين قناة الإشعارات الإدارية إلى {target_ch.mention}.")
+
+
+@bot.event
+async def on_voice_state_update(member: discord.Member, before: discord.VoiceState, after: discord.VoiceState):
+    if member.bot:
+        return
+
+    if before.channel and before.channel.id in temp_rooms and (not after.channel or after.channel.id != before.channel.id):
+        b_info = temp_rooms.get(before.channel.id)
+        if b_info and member.id in b_info.get("muted_ids", set()):
+            b_info["muted_ids"].discard(member.id)
+            try:
+                await member.edit(mute=False)
+            except Exception:
+                pass
+
+    if after.channel and is_create_room_channel(after.channel):
+        guild = member.guild
+        exact_name = exact_member_name(member.display_name)
+        overwrites = {
+            guild.default_role: discord.PermissionOverwrite(view_channel=True, connect=True, send_messages=True),
+            member: discord.PermissionOverwrite(
+                view_channel=True,
+                connect=True,
+                send_messages=True,
+                manage_channels=True,
+                move_members=True,
+                mute_members=True,
+                deafen_members=True,
+            ),
+        }
+        new_channel = await guild.create_voice_channel(
+            name=exact_name,
+            category=after.channel.category,
+            overwrites=overwrites,
+            reason=f"Created by {member}",
+        )
+        temp_rooms[new_channel.id] = {
+            "guild_id": guild.id,
+            "owner_id": member.id,
+            "base_name": exact_name,
+            "saved_limit": 0,
+            "locked": False,
+            "sleeping": False,
+            "hidden": False,
+            "chat_locked": False,
+            "trusted_ids": set(),
+            "untrusted_ids": set(),
+            "banned_ids": set(),
+            "muted_ids": set(),
+            "dirty": False,
+            "panel_message_ids": [],
+        }
+        await member.move_to(new_channel)
+        await send_control_panel(new_channel, member, delete_previous=False)
+        bot.loop.create_task(room_refresh_loop(new_channel.id))
+
+    affected = []
+    if before.channel and before.channel.id in temp_rooms:
+        affected.append(before.channel)
+    if after.channel and after.channel.id in temp_rooms and after.channel not in affected:
+        affected.append(after.channel)
+
+    for ch in affected:
+        info = temp_rooms.get(ch.id)
+        if not info:
+            continue
+        humans = [m for m in ch.members if not m.bot]
+        if len(humans) == 0:
+            temp_rooms.pop(ch.id, None)
+            try:
+                await ch.delete(reason="Temporary room empty")
+            except Exception:
+                pass
+        else:
+            if info["owner_id"] not in [m.id for m in humans]:
+                info["owner_id"] = humans[0].id
+                info["trusted_ids"].clear()
+                await apply_member_access_overwrites(ch, info)
+            info["dirty"] = True
+
+
+@bot.event
+async def on_ready():
+    print(f"Bot ready: {bot.user} ({bot.user.id})")
+
+
+TOKEN = os.getenv("DISCORD_TOKEN") or os.getenv("TOKEN")
+if TOKEN:
+    bot.run(TOKEN)
