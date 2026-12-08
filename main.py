@@ -38,44 +38,46 @@ INFO_EMBED_DESCRIPTION = (
     "ادارة:sudanship"
 )
 
-# ترتيب الأزرار مطابق لصورة الشرح (18 زر على 5 صفوف: 4، 4، 4، 4، 2)
-# ويطابق أسماء الإيموجيات المرفوعة في السيرفر: 1_ حتى 18:
-BUTTON_LAYOUT: list[tuple[str, str, int]] = [
+# ترتيب الأزرار (19 زر على 5 صفوف: 4، 4، 4، 4، 3) مطابق لصورة الشرح والإيموجيات الإنجليزية
+# ملاحظة: إيموجي المعلومات مرفوع باسم None في السيرفر، وإيموجي إشعار إداري باسم label
+BUTTON_LAYOUT: list[tuple[str, list[str], str, int]] = [
     # الصف 0: تعديل اسم الروم | عدد الأعضاء | قفل الروم | فتح الروم
-    ("rename", "1_", 0),
-    ("limit", "2_", 0),
-    ("lock", "3_", 0),
-    ("unlock", "4_", 0),
+    ("rename", ["rename"], "تعديل اسم الروم", 0),
+    ("limit", ["limit"], "عدد الأعضاء", 0),
+    ("lock", ["lock"], "قفل الروم", 0),
+    ("unlock", ["unlock"], "فتح الروم", 0),
     # الصف 1: مرئي | غير مرئي | فتح دردشة | قفل دردشة
-    ("show", "5_", 1),
-    ("hide", "6_", 1),
-    ("unlock_chat", "7_", 1),
-    ("lock_chat", "8_", 1),
+    ("show", ["show"], "مرئي", 1),
+    ("hide", ["hide"], "غير مرئي", 1),
+    ("unlock_chat", ["unlock_chat"], "فتح دردشة", 1),
+    ("lock_chat", ["lock_chat"], "قفل دردشة", 1),
     # الصف 2: سكون | ثقة | عدم الثقة | حظر عضو
-    ("sleep", "9_", 2),
-    ("trust", "10", 2),
-    ("untrust", "11", 2),
-    ("ban", "12", 2),
+    ("sleep", ["sleep"], "سكون", 2),
+    ("trust", ["trust"], "ثقة", 2),
+    ("untrust", ["untrust"], "عدم الثقة", 2),
+    ("ban", ["ban"], "حظر عضو", 2),
     # الصف 3: رفع الحظر | دعوة عضو | حذف الدردشة | ميوت عام
-    ("unban", "13", 3),
-    ("invite", "14", 3),
-    ("clear_chat", "15", 3),
-    ("mute_all", "16", 3),
-    # الصف 4: إشعار إداري | معلومات
-    ("staff_alert", "17", 4),
-    ("info", "18", 4),
+    ("unban", ["unban"], "رفع الحظر", 3),
+    ("invite", ["invite"], "دعوة عضو", 3),
+    ("clear_chat", ["clear_chat"], "حذف الدردشة", 3),
+    ("mute_all", ["mute_all"], "ميوت عام", 3),
+    # الصف 4: فك ميوت عام | إشعار إداري | معلومات
+    ("unmute_all", ["unmute_all"], "فك ميوت عام", 4),
+    ("staff_alert", ["label", "staff_alert"], "إشعار إداري", 4),
+    ("info", ["None", "info"], "معلومات", 4),
 ]
 
 
-def resolve_guild_emoji(guild: discord.Guild | None, emoji_name: str) -> discord.Emoji | str | None:
+def resolve_guild_emoji(guild: discord.Guild | None, candidates: list[str]) -> discord.Emoji | None:
     if not guild:
         return None
-    target_clean = emoji_name.rstrip("_")
+    for cand in candidates:
+        for em in guild.emojis:
+            if em.name == cand:
+                return em
+    lower_cands = {c.lower() for c in candidates}
     for em in guild.emojis:
-        if em.name == emoji_name:
-            return em
-    for em in guild.emojis:
-        if em.name.rstrip("_") == target_clean:
+        if em.name.lower() in lower_cands:
             return em
     return None
 
@@ -167,10 +169,21 @@ async def apply_member_access_overwrites(channel: discord.VoiceChannel, info: di
     hidden = info.get("hidden", False)
     chat_locked = info.get("chat_locked", False)
 
+    humans_count = len([m for m in channel.members if not m.bot])
+    limit_full = bool(channel.user_limit and channel.user_limit > 0 and humans_count >= channel.user_limit)
+
+    # القاعدة المطلوبة:
+    # - لو الروم مخفي أو الليمت مليان أو وضع السكون مفعّل: اللي بره بره (لا يشوف الشات والأزرار ولا يدخل).
+    # - لو الروم مفتوح وغير مخفي وغير ممتلئ وغير نائم: اللي بره يشوف الصور والأزرار والشات (ما لم يتم قفل الدردشة).
+    outside_can_view = not (hidden or sleeping or limit_full)
+    outside_can_connect = not (hidden or sleeping or locked or limit_full)
+    outside_can_send = outside_can_view and not chat_locked
+
     base_ow = channel.overwrites_for(default_role)
-    base_ow.view_channel = False if hidden else True
-    base_ow.connect = False if (sleeping or locked) else True
-    base_ow.send_messages = False if (sleeping or chat_locked) else True
+    base_ow.view_channel = outside_can_view
+    base_ow.connect = outside_can_connect
+    base_ow.send_messages = outside_can_send
+    base_ow.read_message_history = outside_can_view
     await channel.set_permissions(default_role, overwrite=base_ow)
 
     # ضمان بقاء صلاحيات صاحب الروم كاملة داخل رومه
@@ -180,6 +193,7 @@ async def apply_member_access_overwrites(channel: discord.VoiceChannel, info: di
         owner_ow.view_channel = True
         owner_ow.connect = True
         owner_ow.send_messages = True
+        owner_ow.read_message_history = True
         owner_ow.manage_channels = True
         owner_ow.move_members = True
         owner_ow.mute_members = True
@@ -192,6 +206,7 @@ async def apply_member_access_overwrites(channel: discord.VoiceChannel, info: di
             ow = channel.overwrites_for(member)
             ow.connect = False
             ow.view_channel = False
+            ow.send_messages = False
             await channel.set_permissions(member, overwrite=ow)
 
     for uid in info.get("untrusted_ids", set()):
@@ -207,8 +222,8 @@ async def apply_member_access_overwrites(channel: discord.VoiceChannel, info: di
         member = guild.get_member(uid)
         if member:
             ow = channel.overwrites_for(member)
-            ow.connect = True
-            ow.view_channel = True
+            ow.connect = True if not sleeping else False
+            ow.view_channel = True if not sleeping else False
             await channel.set_permissions(member, overwrite=ow)
 
 
@@ -337,8 +352,14 @@ class RenameModal(discord.ui.Modal, title="تغيير اسم الروم"):
             return
         info = temp_rooms.get(self.channel.id, {})
         clean = exact_member_name(self.new_name.value)
-        if info.get("sleeping") and "🌙" not in clean:
-            clean = f"{clean} 🌙"[:100]
+        if info.get("sleeping"):
+            info["base_name"] = strip_sleep_emoji(clean)
+            temp_rooms[self.channel.id] = info
+            sleep_emoji_obj = resolve_guild_emoji(self.channel.guild, ["sleep"])
+            sleep_label = str(sleep_emoji_obj) if sleep_emoji_obj else "🌙"
+            await self.channel.edit(name=sleep_label[:100])
+            await interaction.response.send_message("تم حفظ الاسم الجديد، وسيظهر عند فك وضع السكون.", ephemeral=True)
+            return
         await self.channel.edit(name=clean)
         info["base_name"] = strip_sleep_emoji(clean)
         temp_rooms[self.channel.id] = info
@@ -586,10 +607,10 @@ class InviteSelectView(discord.ui.View):
 
 
 class ControlActionButton(discord.ui.Button):
-    def __init__(self, action_key: str, emoji_ref: discord.Emoji | str | None, fallback_label: str, row: int):
+    def __init__(self, action_key: str, emoji_obj: discord.Emoji | None, fallback_title: str, row: int):
         super().__init__(
-            label=None if emoji_ref else fallback_label,
-            emoji=emoji_ref,
+            label=None if emoji_obj else fallback_title,
+            emoji=emoji_obj,
             style=discord.ButtonStyle.secondary,
             row=row,
             custom_id=f"ctrl_{action_key}",
@@ -649,13 +670,36 @@ class ControlActionButton(discord.ui.Button):
             await interaction.response.send_message("تم قفل دردشة الروم.", ephemeral=True)
 
         elif act == "sleep":
-            info["sleeping"] = True
-            base = strip_sleep_emoji(info.get("base_name", ch.name))
-            info["base_name"] = base
-            sleeping_name = f"{base} 🌙"[:100]
-            await ch.edit(name=sleeping_name)
-            await apply_member_access_overwrites(ch, info)
-            await interaction.response.send_message("تم تفعيل وضع السكون وإضافة 🌙 وقفل الدخول والكتابة.", ephemeral=True)
+            owner_member = ch.guild.get_member(info["owner_id"]) or interaction.user
+            sleep_emoji_obj = resolve_guild_emoji(ch.guild, ["sleep"])
+            sleep_name = str(sleep_emoji_obj)[:100] if sleep_emoji_obj else "🌙"
+
+            if not info.get("sleeping", False):
+                current_clean = strip_sleep_emoji(ch.name)
+                if current_clean and current_clean != sleep_name:
+                    info["base_name"] = current_clean
+                elif not info.get("base_name"):
+                    info["base_name"] = exact_member_name(owner_member.display_name)
+                info["sleeping"] = True
+                if isinstance(owner_member, discord.Member) and owner_member.voice:
+                    try:
+                        await owner_member.edit(deafen=True, mute=True)
+                    except Exception:
+                        pass
+                await ch.edit(name=sleep_name)
+                await apply_member_access_overwrites(ch, info)
+                await interaction.response.send_message("تم تفعيل وضع السكون وتفعيل الديفن.", ephemeral=True)
+            else:
+                info["sleeping"] = False
+                restored_name = info.get("base_name") or exact_member_name(owner_member.display_name)
+                if isinstance(owner_member, discord.Member) and owner_member.voice:
+                    try:
+                        await owner_member.edit(deafen=False, mute=False)
+                    except Exception:
+                        pass
+                await ch.edit(name=restored_name)
+                await apply_member_access_overwrites(ch, info)
+                await interaction.response.send_message(f"تم فك وضع السكون وإرجاع اسم الروم إلى: **{restored_name}**", ephemeral=True)
 
         elif act == "trust":
             await interaction.response.send_message(
@@ -754,9 +798,9 @@ class RoomControlView(discord.ui.View):
         super().__init__(timeout=None)
         self.channel_id = channel_id
         self.owner_id = owner_id
-        for action_key, emoji_name, row in BUTTON_LAYOUT:
-            emoji_obj = resolve_guild_emoji(guild, emoji_name)
-            self.add_item(ControlActionButton(action_key, emoji_obj, emoji_name, row))
+        for action_key, emoji_cands, fallback_title, row in BUTTON_LAYOUT:
+            emoji_obj = resolve_guild_emoji(guild, emoji_cands)
+            self.add_item(ControlActionButton(action_key, emoji_obj, fallback_title, row))
 
     async def _get_room_and_owner(self, interaction: discord.Interaction) -> tuple[discord.VoiceChannel | None, dict | None]:
         info = temp_rooms.get(self.channel_id)
@@ -788,7 +832,7 @@ async def send_control_panel(channel: discord.VoiceChannel, owner: discord.Membe
     humans = [m for m in channel.members if not m.bot]
     profile_buf = await render_profile_box(owner, humans)
 
-    # إرسال الصور مرتبة تحت بعض في رسائل منفصلة بنفس ترتيب الصورة الثالثة
+    # إرسال الصور مرتبة تحت بعض في رسائل منفصلة
     sent_ids: list[int] = []
     if os.path.exists(BANNER_PATH):
         m1 = await channel.send(file=discord.File(BANNER_PATH, filename="control_banner.png"))
@@ -932,7 +976,7 @@ async def on_voice_state_update(member: discord.Member, before: discord.VoiceSta
             if info["owner_id"] not in [m.id for m in humans]:
                 info["owner_id"] = humans[0].id
                 info["trusted_ids"].clear()
-                await apply_member_access_overwrites(ch, info)
+            await apply_member_access_overwrites(ch, info)
             info["dirty"] = True
 
 
