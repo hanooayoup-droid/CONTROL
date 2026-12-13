@@ -992,8 +992,329 @@ async def on_voice_state_update(member: discord.Member, before: discord.VoiceSta
             info["dirty"] = True
 
 
+# ==============================================================================
+# نظام تتبع رياكتات الإدارة (-q) والتصفير التلقائي كل يوم سبت
+# ==============================================================================
+import json
+from datetime import timedelta
+from discord.ext import tasks
+
+MANAGEMENT_ROLE_NAMES = {"management", "managment", "إدارة", "الادارة"}
+TRACKED_REACTION_CHANNELS = {
+    "locket",
+    "feelings",
+    "azkar",
+    "ajr",
+    "news",
+    "events",
+    "boost",
+    "art",
+    "confessions",
+}
+TRACKED_CHANNEL_ORDER = [
+    "locket",
+    "feelings",
+    "azkar",
+    "ajr",
+    "news",
+    "events",
+    "boost",
+    "art",
+    "confessions",
+]
+REACTIONS_PER_POINT = 10
+REACTION_STATS_FILE = "reaction_stats.json"
+
+# guild_id -> { user_id_str: { "total_reactions": int, "channels": { ch_name: { "reactions": int, "messages": set/list } } } }
+reaction_stats: dict[str, dict[str, dict]] = {}
+
+
+def _load_reaction_stats():
+    global reaction_stats
+    if not os.path.exists(REACTION_STATS_FILE):
+        reaction_stats = {}
+        return
+    try:
+        with open(REACTION_STATS_FILE, "r", encoding="utf-8") as fp:
+            raw = json.load(fp)
+        if isinstance(raw, dict):
+            reaction_stats = raw
+        else:
+            reaction_stats = {}
+    except Exception:
+        reaction_stats = {}
+
+
+def _save_reaction_stats():
+    try:
+        serializable = {}
+        for gid, users in reaction_stats.items():
+            serializable[gid] = {}
+            for uid, udata in users.items():
+                chs_out = {}
+                for ch_name, cdata in udata.get("channels", {}).items():
+                    msgs = cdata.get("messages", [])
+                    if isinstance(msgs, set):
+                        msgs = list(msgs)
+                    chs_out[ch_name] = {
+                        "reactions": int(cdata.get("reactions", 0)),
+                        "messages": msgs,
+                    }
+                serializable[gid][uid] = {
+                    "total_reactions": int(udata.get("total_reactions", 0)),
+                    "channels": chs_out,
+                }
+        with open(REACTION_STATS_FILE, "w", encoding="utf-8") as fp:
+            json.dump(serializable, fp, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+
+def _is_management_member(member: discord.abc.User | discord.Member | None) -> bool:
+    if not isinstance(member, discord.Member) or member.bot:
+        return False
+    for r in member.roles:
+        if r.name.strip().lower() in MANAGEMENT_ROLE_NAMES:
+            return True
+    return False
+
+
+def _normalize_tracked_channel_name(channel: discord.abc.GuildChannel | discord.Thread | None) -> str | None:
+    if channel is None:
+        return None
+    raw_name = getattr(channel, "name", "") or ""
+    low = raw_name.strip().lower().lstrip("#")
+    if low in TRACKED_REACTION_CHANNELS:
+        return low
+    # دعم الأسماء المركبة مثل locket-1 أو confessions-chat
+    for base in TRACKED_CHANNEL_ORDER:
+        if low == base or low.startswith(f"{base}-") or low.startswith(f"{base}_"):
+            return base
+    return None
+
+
+def _ensure_user_stat(guild_id: int, user_id: int) -> dict:
+    gkey = str(guild_id)
+    ukey = str(user_id)
+    if gkey not in reaction_stats:
+        reaction_stats[gkey] = {}
+    if ukey not in reaction_stats[gkey]:
+        reaction_stats[gkey][ukey] = {
+            "total_reactions": 0,
+            "channels": {},
+        }
+    return reaction_stats[gkey][ukey]
+
+
+def _record_reaction_delta(guild_id: int, user_id: int, ch_key: str, message_id: int, delta: int):
+    udata = _ensure_user_stat(guild_id, user_id)
+    chs = udata.setdefault("channels", {})
+    cdata = chs.setdefault(ch_key, {"reactions": 0, "messages": []})
+    msgs = cdata.get("messages", [])
+    if not isinstance(msgs, list):
+        msgs = list(msgs)
+
+    new_ch_reacts = max(0, int(cdata.get("reactions", 0)) + delta)
+    cdata["reactions"] = new_ch_reacts
+
+    if delta > 0 and message_id not in msgs:
+        msgs.append(message_id)
+    elif delta < 0 and new_ch_reacts == 0 and message_id in msgs:
+        msgs.remove(message_id)
+
+    cdata["messages"] = msgs
+
+    total = sum(int(item.get("reactions", 0)) for item in chs.values())
+    udata["total_reactions"] = total
+    _save_reaction_stats()
+
+
+def _reset_guild_reaction_stats(guild_id: int):
+    gkey = str(guild_id)
+    if gkey in reaction_stats:
+        reaction_stats[gkey] = {}
+        _save_reaction_stats()
+
+
+def _next_saturday_midnight() -> datetime:
+    now = datetime.now()
+    # في Python: Monday=0 .. Friday=4, Saturday=5, Sunday=6
+    days_ahead = (5 - now.weekday()) % 7
+    target_date = (now + timedelta(days=days_ahead)).date()
+    next_sat = datetime(target_date.year, target_date.month, target_date.day, 0, 0, 0)
+    if next_sat <= now:
+        next_sat += timedelta(days=7)
+    return next_sat
+
+
+def _build_q_embed(guild: discord.Guild, target_member: discord.Member) -> discord.Embed:
+    udata = _ensure_user_stat(guild.id, target_member.id)
+    total_reactions = int(udata.get("total_reactions", 0))
+    earned_points = total_reactions // REACTIONS_PER_POINT
+    remainder_reactions = total_reactions % REACTIONS_PER_POINT
+    next_reset = _next_saturday_midnight().strftime("%Y-%m-%d %I:%M %p")
+
+    chs_data = udata.get("channels", {})
+    lines = []
+    for ch_name in TRACKED_CHANNEL_ORDER:
+        c_info = chs_data.get(ch_name, {})
+        r_cnt = int(c_info.get("reactions", 0))
+        m_cnt = len(c_info.get("messages", []))
+        lines.append(f"**#{ch_name}** — `{r_cnt:,}` reactions (`{m_cnt}` messages)")
+
+    embed = discord.Embed(
+        title="Staff Reaction Statistics",
+        description=(
+            f"**Admin:** {target_member.mention} (`{exact_member_name(target_member.display_name)}`)
+"
+            f"**Total Reactions:** `{total_reactions:,}`
+"
+            f"**Reaction Points:** `{earned_points}` pts (`{REACTIONS_PER_POINT}` reactions = `1` point • `{remainder_reactions}/{REACTIONS_PER_POINT}` to next point)"
+        ),
+        color=discord.Color.from_rgb(185, 28, 28),
+        timestamp=datetime.now(),
+    )
+    embed.set_author(
+        name=f"{exact_member_name(target_member.display_name)} • management",
+        icon_url=target_member.display_avatar.url,
+    )
+    embed.set_thumbnail(url=target_member.display_avatar.url)
+    embed.add_field(
+        name="Reactions by Channel",
+        value="
+".join(lines),
+        inline=False,
+    )
+    embed.set_footer(text=f"sudanship • Auto-reset every Saturday ({next_reset})")
+    return embed
+
+
+class ReactionStatsView(discord.ui.View):
+    def __init__(self, guild_id: int, target_user_id: int, requester_id: int):
+        super().__init__(timeout=300)
+        self.guild_id = guild_id
+        self.target_user_id = target_user_id
+        self.requester_id = requester_id
+
+    @discord.ui.button(label="Refresh", style=discord.ButtonStyle.secondary)
+    async def refresh_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        guild = interaction.guild
+        if not guild:
+            return
+        member = guild.get_member(self.target_user_id)
+        if not member:
+            try:
+                member = await guild.fetch_member(self.target_user_id)
+            except Exception:
+                member = None
+        if not member:
+            await interaction.response.send_message("العضو غير موجود في السيرفر.", ephemeral=True)
+            return
+        embed = _build_q_embed(guild, member)
+        await interaction.response.edit_message(embed=embed, view=self)
+
+
+@bot.event
+async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
+    if not payload.guild_id or not payload.user_id:
+        return
+    if bot.user and payload.user_id == bot.user.id:
+        return
+
+    guild = bot.get_guild(payload.guild_id)
+    if not guild:
+        return
+
+    member = payload.member or guild.get_member(payload.user_id)
+    if not member:
+        try:
+            member = await guild.fetch_member(payload.user_id)
+        except Exception:
+            member = None
+
+    if not _is_management_member(member):
+        return
+
+    channel = guild.get_channel(payload.channel_id)
+    ch_key = _normalize_tracked_channel_name(channel)
+    if not ch_key:
+        return
+
+    _record_reaction_delta(payload.guild_id, payload.user_id, ch_key, payload.message_id, +1)
+
+
+@bot.event
+async def on_raw_reaction_remove(payload: discord.RawReactionActionEvent):
+    if not payload.guild_id or not payload.user_id:
+        return
+    if bot.user and payload.user_id == bot.user.id:
+        return
+
+    guild = bot.get_guild(payload.guild_id)
+    if not guild:
+        return
+
+    member = guild.get_member(payload.user_id)
+    if not member:
+        try:
+            member = await guild.fetch_member(payload.user_id)
+        except Exception:
+            member = None
+
+    if member is not None and not _is_management_member(member):
+        return
+
+    channel = guild.get_channel(payload.channel_id)
+    ch_key = _normalize_tracked_channel_name(channel)
+    if not ch_key:
+        return
+
+    _record_reaction_delta(payload.guild_id, payload.user_id, ch_key, payload.message_id, -1)
+
+
+@bot.command(name="q")
+async def reaction_points_cmd(ctx: commands.Context, member: discord.Member | None = None):
+    if not ctx.guild:
+        return
+    target = member or (ctx.author if isinstance(ctx.author, discord.Member) else None)
+    if not target:
+        return
+    if not _is_management_member(target):
+        await ctx.send("هذا الأمر مخصص لأصحاب رول `management` فقط.", delete_after=10)
+        return
+
+    embed = _build_q_embed(ctx.guild, target)
+    view = ReactionStatsView(ctx.guild.id, target.id, ctx.author.id)
+    await ctx.send(embed=embed, view=view)
+
+
+@tasks.loop(minutes=1)
+async def weekly_saturday_reset_task():
+    now = datetime.now()
+    # تصفير تلقائي بداية كل يوم سبت (Saturday == 5 عند 00:00)
+    if now.weekday() == 5 and now.hour == 0 and now.minute == 0:
+        for gid in list(reaction_stats.keys()):
+            if gid.isdigit():
+                _reset_guild_reaction_stats(int(gid))
+        for guild in bot.guilds:
+            _reset_guild_reaction_stats(guild.id)
+        await asyncio.sleep(65)
+
+
+@weekly_saturday_reset_task.before_loop
+async def before_weekly_saturday_reset_task():
+    await bot.wait_until_ready()
+
+
+_load_reaction_stats()
+
+_orig_on_ready = bot.on_ready
+
+
 @bot.event
 async def on_ready():
+    if not weekly_saturday_reset_task.is_running():
+        weekly_saturday_reset_task.start()
     print(f"Bot ready: {bot.user} ({bot.user.id})")
 
 
