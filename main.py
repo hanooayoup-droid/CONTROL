@@ -1,11 +1,12 @@
 import asyncio
-from datetime import datetime
+from datetime import datetime, timedelta
 import io
+import json
 import os
-import discord
-from discord.ext import commands
-from PIL import Image, ImageDraw
 import aiohttp
+import discord
+from discord.ext import commands, tasks
+from PIL import Image, ImageDraw
 
 intents = discord.Intents.default()
 intents.guilds = True
@@ -995,9 +996,6 @@ async def on_voice_state_update(member: discord.Member, before: discord.VoiceSta
 # ==============================================================================
 # نظام تتبع رياكتات الإدارة (-q) والتصفير التلقائي كل يوم سبت
 # ==============================================================================
-import json
-from datetime import timedelta
-from discord.ext import tasks
 
 MANAGEMENT_ROLE_NAMES = {"management", "managment", "إدارة", "الادارة"}
 TRACKED_REACTION_CHANNELS = {
@@ -1165,10 +1163,8 @@ def _build_q_embed(guild: discord.Guild, target_member: discord.Member) -> disco
     embed = discord.Embed(
         title="Staff Reaction Statistics",
         description=(
-            f"**Admin:** {target_member.mention} (`{exact_member_name(target_member.display_name)}`)
-"
-            f"**Total Reactions:** `{total_reactions:,}`
-"
+            f"**Admin:** {target_member.mention} (`{exact_member_name(target_member.display_name)}`)" + chr(10) +
+            f"**Total Reactions:** `{total_reactions:,}`" + chr(10) +
             f"**Reaction Points:** `{earned_points}` pts (`{REACTIONS_PER_POINT}` reactions = `1` point • `{remainder_reactions}/{REACTIONS_PER_POINT}` to next point)"
         ),
         color=discord.Color.from_rgb(185, 28, 28),
@@ -1181,8 +1177,7 @@ def _build_q_embed(guild: discord.Guild, target_member: discord.Member) -> disco
     embed.set_thumbnail(url=target_member.display_avatar.url)
     embed.add_field(
         name="Reactions by Channel",
-        value="
-".join(lines),
+        value=chr(10).join(lines),
         inline=False,
     )
     embed.set_footer(text=f"sudanship • Auto-reset every Saturday ({next_reset})")
@@ -1307,9 +1302,6 @@ async def before_weekly_saturday_reset_task():
 
 
 _load_reaction_stats()
-
-_orig_on_ready = bot.on_ready
-
 
 @bot.event
 async def on_ready():
