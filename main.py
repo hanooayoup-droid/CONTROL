@@ -1125,6 +1125,11 @@ def _record_reaction_delta(guild_id: int, user_id: int, ch_key: str, message_id:
     total = sum(int(item.get("reactions", 0)) for item in chs.values())
     udata["total_reactions"] = total
     _save_reaction_stats()
+    try:
+        loop = asyncio.get_running_loop()
+        loop.create_task(_refresh_active_q_embeds(guild_id, user_id))
+    except RuntimeError:
+        pass
 
 
 def _reset_guild_reaction_stats(guild_id: int):
@@ -1267,6 +1272,45 @@ async def on_raw_reaction_remove(payload: discord.RawReactionActionEvent):
     _record_reaction_delta(payload.guild_id, payload.user_id, ch_key, payload.message_id, -1)
 
 
+# تتبع رسائل أمر -q المفتوحة لكل إداري لتحديثها تلقائياً عند إضافة أو إزالة رياكت
+# key: (guild_id, target_user_id) -> list of (channel_id, message_id)
+active_q_messages: dict[tuple[int, int], list[tuple[int, int]]] = {}
+
+
+async def _refresh_active_q_embeds(guild_id: int, target_user_id: int):
+    key = (guild_id, target_user_id)
+    entries = active_q_messages.get(key, [])
+    if not entries:
+        return
+    guild = bot.get_guild(guild_id)
+    if not guild:
+        return
+    member = guild.get_member(target_user_id)
+    if not member:
+        try:
+            member = await guild.fetch_member(target_user_id)
+        except Exception:
+            member = None
+    if not member:
+        return
+
+    new_embed = _build_q_embed(guild, member)
+    remaining: list[tuple[int, int]] = []
+    for ch_id, msg_id in entries:
+        ch = guild.get_channel(ch_id)
+        if not isinstance(ch, (discord.TextChannel, discord.Thread)):
+            continue
+        try:
+            msg = await ch.fetch_message(msg_id)
+            await msg.edit(embed=new_embed)
+            remaining.append((ch_id, msg_id))
+        except discord.NotFound:
+            pass
+        except Exception:
+            remaining.append((ch_id, msg_id))
+    active_q_messages[key] = remaining[-5:]
+
+
 @bot.command(name="q")
 async def reaction_points_cmd(ctx: commands.Context, member: discord.Member | None = None):
     if not ctx.guild:
@@ -1280,7 +1324,11 @@ async def reaction_points_cmd(ctx: commands.Context, member: discord.Member | No
 
     embed = _build_q_embed(ctx.guild, target)
     view = ReactionStatsView(ctx.guild.id, target.id, ctx.author.id)
-    await ctx.send(embed=embed, view=view)
+    sent_msg = await ctx.send(embed=embed, view=view)
+    key = (ctx.guild.id, target.id)
+    bucket = active_q_messages.setdefault(key, [])
+    bucket.append((ctx.channel.id, sent_msg.id))
+    active_q_messages[key] = bucket[-5:]
 
 
 @tasks.loop(minutes=1)
