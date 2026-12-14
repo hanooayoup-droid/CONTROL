@@ -31,6 +31,29 @@ if env_create_id.isdigit():
 
 CREATE_ROOM_NAMES = {"create room", "join to create", "كريت روم", "انشاء روم"}
 
+
+HIGH_STAFF_ROLE_NAMES = {"high staff", "high-staff", "high_staff", "هاي ستاف"}
+
+
+def _is_high_staff(member: discord.abc.User | discord.Member | None) -> bool:
+    if not isinstance(member, discord.Member) or member.bot:
+        return False
+    for r in member.roles:
+        normalized = " ".join(r.name.strip().lower().replace("_", " ").replace("-", " ").split())
+        if normalized in HIGH_STAFF_ROLE_NAMES:
+            return True
+    return False
+
+
+# guild_id -> bool (True = متوقف عن إرسال البنر واللوحة، False = شغال)
+control_panel_paused: dict[int, bool] = {}
+
+# guild_id -> bool (True = وضع -سكوت مفعّل)
+silence_mode_active: dict[int, bool] = {}
+
+# (guild_id, channel_id) -> set of muted user_ids by -سكوت
+silenced_room_members: dict[tuple[int, int], set[int]] = {}
+
 # guild_id -> log_channel_id (يتم ضبطه بأمر -كنترول)
 alert_channels: dict[int, int] = {}
 
@@ -827,6 +850,8 @@ async def send_control_panel(channel: discord.VoiceChannel, owner: discord.Membe
     info = temp_rooms.get(channel.id)
     if not info:
         return
+    if control_panel_paused.get(channel.guild.id, False):
+        return
 
     if delete_previous:
         for msg_id in info.get("panel_message_ids", []):
@@ -973,6 +998,41 @@ async def on_voice_state_update(member: discord.Member, before: discord.VoiceSta
         affected.append(before.channel)
     if after.channel and after.channel.id in temp_rooms and after.channel not in affected:
         affected.append(after.channel)
+
+    # معالجة وضع -سكوت عند خروج عضو أو دخول عضو جديد في الرومات
+    for v_ch in [c for c in [before.channel, after.channel] if isinstance(c, discord.VoiceChannel)]:
+        if v_ch.id == (before.channel.id if before.channel else -1) and (
+            not after.channel or after.channel.id != v_ch.id
+        ):
+            key_b = (v_ch.guild.id, v_ch.id)
+            muted_set_b = silenced_room_members.get(key_b, set())
+            if member.id in muted_set_b:
+                muted_set_b.discard(member.id)
+                try:
+                    await member.edit(mute=False)
+                except Exception:
+                    pass
+            rem_humans = [m for m in v_ch.members if not m.bot]
+            if len(rem_humans) == 0 and muted_set_b:
+                for uid_m in list(muted_set_b):
+                    mem_m = v_ch.guild.get_member(uid_m)
+                    if mem_m:
+                        try:
+                            await mem_m.edit(mute=False)
+                        except Exception:
+                            pass
+                muted_set_b.clear()
+                silenced_room_members.pop(key_b, None)
+
+        if silence_mode_active.get(v_ch.guild.id, False):
+            if after.channel and after.channel.id == v_ch.id and not _is_high_staff(member):
+                key_a = (v_ch.guild.id, v_ch.id)
+                muted_set_a = silenced_room_members.setdefault(key_a, set())
+                try:
+                    await member.edit(mute=True)
+                    muted_set_a.add(member.id)
+                except Exception:
+                    pass
 
     for ch in affected:
         info = temp_rooms.get(ch.id)
@@ -1357,6 +1417,90 @@ async def on_ready():
         weekly_saturday_reset_task.start()
     print(f"Bot ready: {bot.user} ({bot.user.id})")
 
+
+
+
+# ==============================================================================
+# أوامر high staff: -ايقاف ، -تشغيل ، -سكوت
+# ==============================================================================
+
+
+async def _apply_silence_to_guild(guild: discord.Guild, enable: bool):
+    silence_mode_active[guild.id] = enable
+    if enable:
+        for ch in guild.voice_channels:
+            key = (guild.id, ch.id)
+            muted_ids = silenced_room_members.setdefault(key, set())
+            for m in ch.members:
+                if not m.bot and not _is_high_staff(m):
+                    try:
+                        await m.edit(mute=True)
+                        muted_ids.add(m.id)
+                    except Exception:
+                        pass
+    else:
+        for (gid, ch_id), muted_ids in list(silenced_room_members.items()):
+            if gid != guild.id:
+                continue
+            ch = guild.get_channel(ch_id)
+            for uid in list(muted_ids):
+                m = guild.get_member(uid)
+                if m:
+                    try:
+                        await m.edit(mute=False)
+                    except Exception:
+                        pass
+            silenced_room_members.pop((gid, ch_id), None)
+        for ch in guild.voice_channels:
+            for m in ch.members:
+                if not m.bot and not _is_high_staff(m) and m.voice and m.voice.mute:
+                    try:
+                        await m.edit(mute=False)
+                    except Exception:
+                        pass
+
+
+@bot.command(name="ايقاف")
+async def pause_control_cmd(ctx: commands.Context):
+    if not ctx.guild or not isinstance(ctx.author, discord.Member):
+        return
+    if not _is_high_staff(ctx.author):
+        return
+    control_panel_paused[ctx.guild.id] = True
+    await ctx.send("تم إيقاف إرسال البنر ولوحة التحكم في الرومات المؤقتة.")
+
+
+@bot.command(name="تشغيل")
+async def resume_control_cmd(ctx: commands.Context):
+    if not ctx.guild or not isinstance(ctx.author, discord.Member):
+        return
+    if not _is_high_staff(ctx.author):
+        return
+    control_panel_paused[ctx.guild.id] = False
+    restored_rooms = 0
+    for ch_id, info in list(temp_rooms.items()):
+        ch = ctx.guild.get_channel(ch_id)
+        if isinstance(ch, discord.VoiceChannel):
+            humans = [m for m in ch.members if not m.bot]
+            if humans:
+                owner = ctx.guild.get_member(info.get("owner_id", 0)) or humans[0]
+                await send_control_panel(ch, owner, delete_previous=True)
+                restored_rooms += 1
+    await ctx.send(f"تم تشغيل إرسال البنر واللوحة والأزرار (تم تحديث {restored_rooms} روم نشط).")
+
+
+@bot.command(name="سكوت")
+async def silence_voice_cmd(ctx: commands.Context):
+    if not ctx.guild or not isinstance(ctx.author, discord.Member):
+        return
+    if not _is_high_staff(ctx.author):
+        return
+    new_state = not silence_mode_active.get(ctx.guild.id, False)
+    await _apply_silence_to_guild(ctx.guild, new_state)
+    if new_state:
+        await ctx.send("تم تفعيل وضع السكوت: تم ميوت الجميع ما عدا high staff، وأي عضو يدخل الرومات سيُعطى ميوت تلقائياً.")
+    else:
+        await ctx.send("تم إيقاف وضع السكوت وفك الميوت عن الأعضاء.")
 
 TOKEN = os.getenv("DISCORD_TOKEN") or os.getenv("TOKEN")
 if TOKEN:
